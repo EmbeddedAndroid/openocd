@@ -137,15 +137,17 @@ static struct eud_swd_transfer eud_queue[EUD_SWD_BUFFER_SIZE];
 static unsigned int eud_queue_len;
 static unsigned int eud_queue_out_len;
 static unsigned int eud_queue_in_len;
-static int eud_speed_index = 0xa;
+static int eud_speed_index = 4;
 
+/*
+ * SWD_FREQ index to SWCLK, as listed by the EUD HPG. The hardware does not
+ * support indices above EUD_SWD_SPEED_INDEX_MAX_SUPPORTED.
+ */
 static const unsigned int eud_speed_khz[] = {
-	120000,
-	80000,
-	60000,
-	40000,
 	30000,
+	20000,
 	15000,
+	10000,
 	7500,
 	3750,
 	1875,
@@ -153,7 +155,10 @@ static const unsigned int eud_speed_khz[] = {
 	469,
 	234,
 	117,
+	59,
+	30,
 };
+#define EUD_SWD_SPEED_INDEX_MAX_SUPPORTED	6
 
 static void eud_close(struct eud_device *dev)
 {
@@ -313,6 +318,11 @@ static int eud_swd_set_speed_index(int speed_index)
 		LOG_ERROR("EUD speed index %d is out of range", speed_index);
 		return ERROR_FAIL;
 	}
+
+	if (speed_index > EUD_SWD_SPEED_INDEX_MAX_SUPPORTED)
+		LOG_WARNING("EUD SWD clock %u kHz is below the %u kHz the hardware supports",
+				eud_speed_khz[speed_index],
+				eud_speed_khz[EUD_SWD_SPEED_INDEX_MAX_SUPPORTED]);
 
 	int retval = eud_op(&eud_swd, EUD_SWD_CMD_FREQ, speed_index);
 	if (retval != ERROR_OK)
