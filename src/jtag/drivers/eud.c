@@ -252,19 +252,47 @@ static int eud_bulk_read(struct eud_device *dev, uint8_t *buf, int len)
 	return ERROR_OK;
 }
 
+static unsigned int eud_put_op(uint8_t *buf, uint8_t opcode, uint32_t payload)
+{
+	buf[0] = opcode;
+	h_u32_to_le(&buf[1], payload);
+
+	return 5;
+}
+
 static int eud_op(struct eud_device *dev, uint8_t opcode, uint32_t payload)
 {
 	uint8_t buf[5];
 
-	buf[0] = opcode;
-	h_u32_to_le(&buf[1], payload);
-
-	return eud_bulk_write(dev, buf, sizeof(buf));
+	return eud_bulk_write(dev, buf, eud_put_op(buf, opcode, payload));
 }
 
 static int eud_op_no_payload(struct eud_device *dev, uint8_t opcode)
 {
 	return eud_bulk_write(dev, &opcode, sizeof(opcode));
+}
+
+/*
+ * An OUT packet that reaches the SWD function while it is still executing the
+ * previous one is not flow controlled: the host gets no valid handshake, the
+ * transfer fails with LIBUSB_ERROR_IO and the function stops answering until
+ * SWD_PERIPH_EN is toggled. So every packet ends with STATUS and FLUSH, and
+ * its reply, which comes only once the commands before the FLUSH have run, is
+ * read before the next packet goes out. buf needs room for the two bytes.
+ */
+static int eud_swd_exec(uint8_t *buf, unsigned int len)
+{
+	uint8_t status[EUD_SWD_STATUS_SIZE];
+
+	assert(len + EUD_SWD_QUEUE_TRAILER_SIZE <= EUD_SWD_BUFFER_SIZE);
+	buf[len++] = EUD_SWD_CMD_STATUS;
+	buf[len++] = EUD_SWD_CMD_FLUSH;
+
+	int retval = eud_bulk_write(&eud_swd, buf, len);
+	if (retval != ERROR_OK)
+		return retval;
+
+	return eud_bulk_read(&eud_swd, status, sizeof(status));
 }
 
 static int eud_ctl_enable_swd(void)
@@ -324,7 +352,8 @@ static int eud_swd_set_speed_index(int speed_index)
 				eud_speed_khz[speed_index],
 				eud_speed_khz[EUD_SWD_SPEED_INDEX_MAX_SUPPORTED]);
 
-	int retval = eud_op(&eud_swd, EUD_SWD_CMD_FREQ, speed_index);
+	uint8_t buf[EUD_SWD_BUFFER_SIZE];
+	int retval = eud_swd_exec(buf, eud_put_op(buf, EUD_SWD_CMD_FREQ, speed_index));
 	if (retval != ERROR_OK)
 		return retval;
 
@@ -342,13 +371,13 @@ static int eud_swd_init_defaults(void)
 	if (retval != ERROR_OK)
 		return retval;
 
-	retval = eud_op(&eud_swd, EUD_SWD_CMD_DELAY,
-					FIELD_PREP(SWD_CMD_DELAY_TIME, 18));
-	if (retval != ERROR_OK)
-		return retval;
+	uint8_t buf[EUD_SWD_BUFFER_SIZE];
+	unsigned int len = eud_put_op(buf, EUD_SWD_CMD_DELAY,
+			FIELD_PREP(SWD_CMD_DELAY_TIME, 18));
+	len += eud_put_op(&buf[len], EUD_SWD_CMD_TIMING,
+			FIELD_PREP(SWD_CMD_TIMING_RETRY_COUNT, 4095));
 
-	return eud_op(&eud_swd, EUD_SWD_CMD_TIMING,
-				  FIELD_PREP(SWD_CMD_TIMING_RETRY_COUNT, 4095));
+	return eud_swd_exec(buf, len);
 }
 
 static int eud_swd_bitbang(uint32_t payload)
@@ -367,16 +396,6 @@ static int eud_swd_bitbang(uint32_t payload)
 	return eud_bulk_read(&eud_swd, in, sizeof(in));
 }
 
-static int eud_ditms_u16(uint16_t tms, uint16_t count)
-{
-	int retval = eud_op(&eud_swd, EUD_SWD_CMD_DITMS,
-			FIELD_PREP(SWD_CMD_DITMS_DATA, tms) |
-			FIELD_PREP(SWD_CMD_DITMS_COUNT, count));
-	if (retval == ERROR_OK)
-		alive_sleep(1);
-	return retval;
-}
-
 static int eud_swd_prepare(void)
 {
 	return eud_swd_init_defaults();
@@ -384,7 +403,8 @@ static int eud_swd_prepare(void)
 
 static int eud_ditms_sequence(const uint8_t *seq, unsigned int bit_len)
 {
-	int retval = ERROR_OK;
+	uint8_t buf[EUD_SWD_BUFFER_SIZE];
+	unsigned int len = 0;
 	unsigned int bit_pos = 0;
 
 	// EUD can issue (N + 1) bits with a single CMD_DITMS
@@ -407,14 +427,21 @@ static int eud_ditms_sequence(const uint8_t *seq, unsigned int bit_len)
 		unsigned int payload_bits = MIN(cmd_len, SWD_CMD_DITMS_DATA_BITS);
 		uint16_t tms = buf_get_u32(seq, bit_pos, payload_bits);
 
-		retval = eud_ditms_u16(tms, cmd_len - 1);
-		if (retval != ERROR_OK)
-			break;
+		if (len + 5 + EUD_SWD_QUEUE_TRAILER_SIZE > EUD_SWD_BUFFER_SIZE) {
+			int retval = eud_swd_exec(buf, len);
+			if (retval != ERROR_OK)
+				return retval;
 
+			len = 0;
+		}
+
+		len += eud_put_op(&buf[len], EUD_SWD_CMD_DITMS,
+				FIELD_PREP(SWD_CMD_DITMS_DATA, tms) |
+				FIELD_PREP(SWD_CMD_DITMS_COUNT, cmd_len - 1));
 		bit_pos += cmd_len;
 	}
 
-	return retval;
+	return len ? eud_swd_exec(buf, len) : ERROR_OK;
 }
 
 static int eud_swd_switch_seq(enum swd_special_seq seq)
