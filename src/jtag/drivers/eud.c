@@ -667,11 +667,21 @@ static int eud_swd_run_queue(void)
 	return eud_swd_flush_queue();
 }
 
+static int eud_khz(int khz, int *jtag_speed);
+
 static int eud_init(void)
 {
 	eud_queue_len = 0;
 	eud_queue_out_len = 0;
 	eud_queue_in_len = 0;
+
+	/*
+	 * The adapter speed is only applied after init, but init already sets
+	 * up the SWD function, so program the configured clock from the start.
+	 */
+	unsigned int khz = adapter_get_speed_khz();
+	if (khz)
+		eud_khz(khz, &eud_speed_index);
 
 	int ret = libusb_init(&eud_libusb_ctx);
 	if (ret != LIBUSB_SUCCESS) {
