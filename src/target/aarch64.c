@@ -3126,6 +3126,65 @@ COMMAND_HANDLER(aarch64_mask_interrupts_command)
 	return ERROR_OK;
 }
 
+COMMAND_HANDLER(aarch64_sysreg_read_command)
+{
+	if (CMD_ARGC != 5)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	struct target *target = get_current_target(CMD_CTX);
+	if (!target || !target_was_examined(target))
+		return ERROR_TARGET_NOT_EXAMINED;
+	if (target->state != TARGET_HALTED)
+		return ERROR_TARGET_NOT_HALTED;
+
+	struct armv8_common *armv8 = target_to_armv8(target);
+	struct arm *arm = &armv8->arm;
+	if (arm->core_state != ARM_STATE_AARCH64) {
+		command_print(CMD, "target is not in AArch64 state");
+		return ERROR_FAIL;
+	}
+
+	uint32_t fields[5];
+	static const uint32_t limits[] = { 3, 7, 15, 15, 7 };
+	for (unsigned int i = 0; i < ARRAY_SIZE(fields); i++) {
+		COMMAND_PARSE_NUMBER(u32, CMD_ARGV[i], fields[i]);
+		if (fields[i] > limits[i])
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+	}
+	if (fields[0] < 2)
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+
+	struct reg *r0 = &arm->core_cache->reg_list[ARMV8_R0];
+	if (!r0->valid) {
+		command_print(CMD, "X0 was not saved at debug entry");
+		return ERROR_FAIL;
+	}
+	uint64_t saved_r0 = buf_get_u64(r0->value, 0, 64);
+	uint32_t encoding = (fields[0] << 14) | (fields[1] << 11) |
+		(fields[2] << 7) | (fields[3] << 3) | fields[4];
+	struct arm_dpm *dpm = &armv8->dpm;
+	int retval = dpm->prepare(dpm);
+	if (retval != ERROR_OK)
+		return retval;
+
+	/* Keep the saved X0 valid for resume even if the transport fails. */
+	r0->dirty = true;
+	uint64_t value;
+	retval = dpm->instr_read_data_r0_64(dpm, ARMV8_MRS(encoding, 0), &value);
+	int restore = dpm->instr_write_data_dcc_64(dpm,
+		ARMV8_MRS(SYSTEM_DBG_DBGDTR_EL0, 0), saved_r0);
+	int finish = dpm->finish(dpm);
+	if (retval != ERROR_OK)
+		return retval;
+	if (restore != ERROR_OK)
+		return restore;
+	if (finish != ERROR_OK)
+		return finish;
+
+	command_print(CMD, "0x%016" PRIx64, value);
+	return ERROR_OK;
+}
+
 COMMAND_HANDLER(aarch64_mcrmrc_command)
 {
 	bool is_mcr = false;
@@ -3230,6 +3289,13 @@ COMMAND_HANDLER(aarch64_mcrmrc_command)
 }
 
 static const struct command_registration aarch64_exec_command_handlers[] = {
+	{
+		.name = "sysreg_read",
+		.handler = aarch64_sysreg_read_command,
+		.mode = COMMAND_EXEC,
+		.help = "read an AArch64 system register at the current exception level",
+		.usage = "op0 op1 CRn CRm op2",
+	},
 	{
 		.name = "cache_info",
 		.handler = aarch64_handle_cache_info_command,
