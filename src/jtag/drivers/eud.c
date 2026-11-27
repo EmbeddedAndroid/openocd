@@ -76,7 +76,8 @@
 									 EUD_SWD_BB_GPIO_TRST_N | \
 									 EUD_SWD_BB_DAP_TRST_N)
 
-#define EUD_SWD_CMD_FLUSH			1
+// FLUSH on both the SWD and the JTAG function
+#define EUD_CMD_FLUSH				1
 #define EUD_SWD_CMD_FREQ			2
 #define EUD_SWD_CMD_DELAY			3
  // Delay between commands = (N+1) / swd_clk_freq
@@ -276,62 +277,78 @@ static int eud_op_no_payload(struct eud_device *dev, uint8_t opcode)
  * An OUT packet that reaches the SWD function while it is still executing the
  * previous one is not flow controlled: the host gets no valid handshake, the
  * transfer fails with LIBUSB_ERROR_IO and the function stops answering until
- * SWD_PERIPH_EN is toggled. So every packet ends with STATUS and FLUSH, and
- * its reply, which comes only once the commands before the FLUSH have run, is
- * read before the next packet goes out. buf needs room for the two bytes.
+ * SWD_PERIPH_EN is toggled. So every packet ends with a command that replies
+ * (STATUS on the SWD function) and FLUSH, and the reply, which comes only once
+ * the commands before the FLUSH have run, is read before the next packet goes
+ * out. buf needs room for the two bytes.
  */
-static int eud_swd_exec(uint8_t *buf, unsigned int len)
+static int eud_exec(struct eud_device *dev, uint8_t sync_opcode, uint8_t *buf,
+		unsigned int len)
 {
-	uint8_t status[EUD_SWD_STATUS_SIZE];
+	uint8_t reply[EUD_SWD_STATUS_SIZE];
 
 	assert(len + EUD_SWD_QUEUE_TRAILER_SIZE <= EUD_SWD_BUFFER_SIZE);
-	buf[len++] = EUD_SWD_CMD_STATUS;
-	buf[len++] = EUD_SWD_CMD_FLUSH;
+	buf[len++] = sync_opcode;
+	buf[len++] = EUD_CMD_FLUSH;
 
-	int retval = eud_bulk_write(&eud_swd, buf, len);
+	int retval = eud_bulk_write(dev, buf, len);
 	if (retval != ERROR_OK)
 		return retval;
 
-	return eud_bulk_read(&eud_swd, status, sizeof(status));
+	return eud_bulk_read(dev, reply, sizeof(reply));
 }
 
-static int eud_ctl_enable_swd(void)
+static int eud_swd_exec(uint8_t *buf, unsigned int len)
+{
+	return eud_exec(&eud_swd, EUD_SWD_CMD_STATUS, buf, len);
+}
+
+static int eud_ctl_out(uint32_t clear, uint32_t set)
 {
 	int retval = eud_open(EUD_CTL_PID, &eud_ctl);
 	if (retval != ERROR_OK)
 		return retval;
 
-	retval = eud_op(&eud_ctl, EUD_CTL_CMD_CTLOUT_CLR, EUD_CTL_SWD_ON_CLEAR);
+	retval = eud_op(&eud_ctl, EUD_CTL_CMD_CTLOUT_CLR, clear);
 	if (retval != ERROR_OK)
 		goto out;
 
-	retval = eud_op(&eud_ctl, EUD_CTL_CMD_CTLOUT_SET, EUD_CTL_SWD_ON_SET);
+	retval = eud_op(&eud_ctl, EUD_CTL_CMD_CTLOUT_SET, set);
 
 out:
 	eud_close(&eud_ctl);
 	return retval;
 }
 
-static int eud_open_swd_after_enable(void)
+/*
+ * Enabling one debug function makes the EUD drop the other and re-enumerate,
+ * so wait for the new USB function to appear.
+ */
+static int eud_open_after_enable(uint16_t pid, struct eud_device *dev)
 {
-	int retval = eud_ctl_enable_swd();
-	if (retval != ERROR_OK)
-		return retval;
-
 	for (unsigned int i = 0; i < 5000; i++) {
 		alive_sleep(1);
 
-		retval = eud_libusb_reinit();
+		int retval = eud_libusb_reinit();
 		if (retval != ERROR_OK)
 			return retval;
 
-		retval = eud_open_inner(EUD_SWD_PID, &eud_swd, true);
+		retval = eud_open_inner(pid, dev, true);
 		if (retval == ERROR_OK)
 			return ERROR_OK;
 	}
 
-	LOG_ERROR("unable to open EUD USB function %04x:%04x", EUD_VID, EUD_SWD_PID);
+	LOG_ERROR("unable to open EUD USB function %04x:%04x", EUD_VID, pid);
 	return ERROR_FAIL;
+}
+
+static int eud_open_swd_after_enable(void)
+{
+	int retval = eud_ctl_out(EUD_CTL_SWD_ON_CLEAR, EUD_CTL_SWD_ON_SET);
+	if (retval != ERROR_OK)
+		return retval;
+
+	return eud_open_after_enable(EUD_SWD_PID, &eud_swd);
 }
 
 static int eud_reopen_swd(void)
@@ -387,7 +404,7 @@ static int eud_swd_bitbang(uint32_t payload)
 
 	out[0] = EUD_SWD_CMD_BITBANG;
 	h_u32_to_le(&out[1], payload);
-	out[5] = EUD_SWD_CMD_FLUSH;
+	out[5] = EUD_CMD_FLUSH;
 
 	int retval = eud_bulk_write(&eud_swd, out, sizeof(out));
 	if (retval != ERROR_OK)
@@ -401,7 +418,13 @@ static int eud_swd_prepare(void)
 	return eud_swd_init_defaults();
 }
 
-static int eud_ditms_sequence(const uint8_t *seq, unsigned int bit_len)
+/*
+ * SWD_DI_TMS and JTAG_TMS share the payload layout, so one encoder serves
+ * both functions; send puts each packet on the wire. buf keeps room for a
+ * two-byte trailer.
+ */
+static int eud_tms_sequence(uint8_t opcode, int (*send)(uint8_t *buf, unsigned int len),
+		const uint8_t *seq, unsigned int bit_len)
 {
 	uint8_t buf[EUD_SWD_BUFFER_SIZE];
 	unsigned int len = 0;
@@ -428,20 +451,25 @@ static int eud_ditms_sequence(const uint8_t *seq, unsigned int bit_len)
 		uint16_t tms = buf_get_u32(seq, bit_pos, payload_bits);
 
 		if (len + 5 + EUD_SWD_QUEUE_TRAILER_SIZE > EUD_SWD_BUFFER_SIZE) {
-			int retval = eud_swd_exec(buf, len);
+			int retval = send(buf, len);
 			if (retval != ERROR_OK)
 				return retval;
 
 			len = 0;
 		}
 
-		len += eud_put_op(&buf[len], EUD_SWD_CMD_DITMS,
+		len += eud_put_op(&buf[len], opcode,
 				FIELD_PREP(SWD_CMD_DITMS_DATA, tms) |
 				FIELD_PREP(SWD_CMD_DITMS_COUNT, cmd_len - 1));
 		bit_pos += cmd_len;
 	}
 
-	return len ? eud_swd_exec(buf, len) : ERROR_OK;
+	return len ? send(buf, len) : ERROR_OK;
+}
+
+static int eud_ditms_sequence(const uint8_t *seq, unsigned int bit_len)
+{
+	return eud_tms_sequence(EUD_SWD_CMD_DITMS, eud_swd_exec, seq, bit_len);
 }
 
 static int eud_swd_switch_seq(enum swd_special_seq seq)
@@ -605,7 +633,7 @@ static int eud_swd_flush_queue(void)
 	 * filled.
 	 */
 	if (in_len != EUD_SWD_BUFFER_SIZE)
-		out[out_len++] = EUD_SWD_CMD_FLUSH;
+		out[out_len++] = EUD_CMD_FLUSH;
 
 	assert(out_len <= sizeof(out));
 	assert(in_len <= sizeof(in));
