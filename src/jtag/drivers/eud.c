@@ -12,6 +12,7 @@
 #include <helper/bits.h>
 #include <helper/bitfield.h>
 #include <helper/log.h>
+#include <helper/nvp.h>
 #include <jtag/adapter.h>
 #include <jtag/interface.h>
 #include <jtag/swd.h>
@@ -22,6 +23,7 @@
 
 #define EUD_VID							0x05c6
 #define EUD_CTL_PID						0x9501
+#define EUD_JTAG_PID					0x9503
 #define EUD_SWD_PID						0x9504
 #define EUD_INTERFACE					0
 #define EUD_EP_OUT						0x02
@@ -43,19 +45,41 @@
 #define EUD_SWD_QUEUE_TRAILER_SIZE		2
 #define EUD_SWD_STATUS_SIZE				4
 
+#define EUD_CTL_CMD_NOP					0
+#define EUD_CTL_CMD_IN_READ				4
 #define EUD_CTL_CMD_CTLOUT_SET			7
 #define EUD_CTL_CMD_CTLOUT_CLR			8
+
+// ctl_in: set while the DAP is in JTAG, clear in SWD
+#define EUD_CTL_IN_JTAGNSW			BIT(3)
 
 #define EUD_CTL_RCTLR_SRST_N		BIT(0)
 #define EUD_CTL_SWD_PERIPH_EN		BIT(2)
 #define EUD_CTL_JTAG_PERIPH_EN		BIT(4)
 #define EUD_CTL_VDDMIN_TCK_EN		BIT(6)
 #define EUD_CTL_GPIO_JTAG_SEL		BIT(7)
+#define EUD_CTL_GPIO_SWD_SEL		BIT(8)
+#define EUD_CTL_MTAP_MUX_SEL		BIT(9)
 #define EUD_CTL_DAP_MUX_SEL			BIT(10)
+#define EUD_CTL_ACC_TAP_SEL			BIT(11)
 #define EUD_CTL_ACC_TDO_SEL			BIT(17)
 #define EUD_CTL_DAP_TDO_SEL			BIT(18)
 #define EUD_CTL_MTAP_TDO_SEL		BIT(19)
 #define EUD_CTL_DAP_SWDO_SEL		BIT(20)
+
+#define EUD_CTL_ROUTES				(EUD_CTL_GPIO_JTAG_SEL | \
+									 EUD_CTL_GPIO_SWD_SEL | \
+									 EUD_CTL_MTAP_MUX_SEL | \
+									 EUD_CTL_DAP_MUX_SEL | \
+									 EUD_CTL_ACC_TAP_SEL | \
+									 EUD_CTL_ACC_TDO_SEL | \
+									 EUD_CTL_DAP_TDO_SEL | \
+									 EUD_CTL_MTAP_TDO_SEL | \
+									 EUD_CTL_DAP_SWDO_SEL)
+#define EUD_CTL_JTAG_ON_CLEAR		(EUD_CTL_SWD_PERIPH_EN | EUD_CTL_ROUTES)
+#define EUD_CTL_JTAG_ON_SET			(EUD_CTL_RCTLR_SRST_N | \
+									 EUD_CTL_JTAG_PERIPH_EN | \
+									 EUD_CTL_VDDMIN_TCK_EN)
 
 #define EUD_CTL_SWD_ON_CLEAR		(EUD_CTL_JTAG_PERIPH_EN | \
 									 EUD_CTL_GPIO_JTAG_SEL | \
@@ -114,6 +138,32 @@
 #define SWD_CMD_STATUS_CMD_CNTR		GENMASK(31, 16)
 #define EUD_SWD_CMD_PERIPH_RST		8
 
+#define EUD_JTAG_CMD_BITBANG		4
+#define EUD_JTAG_CMD_TMS			5
+#define EUD_JTAG_CMD_PERIPH_RST		0x0e
+#define EUD_JTAG_CMD_FREQ_RD		0x0f
+#define EUD_JTAG_BB_TRST_N			BIT(3)
+#define EUD_JTAG_BB_RCTLR_SRST_N	BIT(4)
+#define EUD_JTAG_BB_GPIO_SRST_N		BIT(5)
+#define EUD_JTAG_BB_GPIO_TRST_N		BIT(6)
+#define EUD_JTAG_BB_RESET_DEFAULT	(EUD_JTAG_BB_TRST_N | \
+									 EUD_JTAG_BB_RCTLR_SRST_N | \
+									 EUD_JTAG_BB_GPIO_SRST_N | \
+									 EUD_JTAG_BB_GPIO_TRST_N)
+
+enum eud_jtag_switch {
+	EUD_JTAG_SWITCH_OFF,
+	EUD_JTAG_SWITCH_AUTO,
+	EUD_JTAG_SWITCH_ON,
+};
+
+static const struct nvp nvp_eud_jtag_switch[] = {
+	{ .name = "off", .value = EUD_JTAG_SWITCH_OFF },
+	{ .name = "auto", .value = EUD_JTAG_SWITCH_AUTO },
+	{ .name = "on", .value = EUD_JTAG_SWITCH_ON },
+	{ .name = NULL, .value = -1 },
+};
+
 struct eud_device {
 	libusb_device_handle *handle;
 	uint16_t pid;
@@ -129,6 +179,7 @@ struct eud_swd_transfer {
 
 static libusb_context *eud_libusb_ctx;
 static struct eud_device eud_ctl;
+static struct eud_device eud_jtag;
 static struct eud_device eud_swd;
 /*
  * Every transfer costs at least one OUT byte, so a queue can never hold more
@@ -139,6 +190,8 @@ static unsigned int eud_queue_len;
 static unsigned int eud_queue_out_len;
 static unsigned int eud_queue_in_len;
 static int eud_speed_index = 4;
+static enum eud_jtag_switch eud_jtag_switch = EUD_JTAG_SWITCH_AUTO;
+static bool eud_jtag_switch_failed;
 
 /*
  * SWD_FREQ index to SWCLK, as listed by the EUD HPG. The hardware does not
@@ -218,6 +271,11 @@ static int eud_open(uint16_t pid, struct eud_device *dev)
 
 static int eud_bulk_write(struct eud_device *dev, const uint8_t *buf, int len)
 {
+	if (!dev->handle) {
+		LOG_ERROR("EUD USB function is not open");
+		return ERROR_FAIL;
+	}
+
 	LOG_DEBUG_IO("EUD pid 0x%04x write len %d opcode 0x%02x", dev->pid, len, buf[0]);
 	int transferred;
 	int ret = libusb_bulk_transfer(dev->handle, EUD_EP_OUT, (unsigned char *)buf,
@@ -316,6 +374,25 @@ static int eud_ctl_out(uint32_t clear, uint32_t set)
 	retval = eud_op(&eud_ctl, EUD_CTL_CMD_CTLOUT_SET, set);
 
 out:
+	eud_close(&eud_ctl);
+	return retval;
+}
+
+static int eud_ctl_in(uint32_t *value)
+{
+	const uint8_t cmd[] = { EUD_CTL_CMD_IN_READ, EUD_CTL_CMD_NOP };
+	uint8_t reply[4];
+
+	int retval = eud_open(EUD_CTL_PID, &eud_ctl);
+	if (retval != ERROR_OK)
+		return retval;
+
+	retval = eud_bulk_write(&eud_ctl, cmd, sizeof(cmd));
+	if (retval == ERROR_OK)
+		retval = eud_bulk_read(&eud_ctl, reply, sizeof(reply));
+	if (retval == ERROR_OK)
+		*value = le_to_h_u32(reply);
+
 	eud_close(&eud_ctl);
 	return retval;
 }
@@ -472,15 +549,190 @@ static int eud_ditms_sequence(const uint8_t *seq, unsigned int bit_len)
 	return eud_tms_sequence(EUD_SWD_CMD_DITMS, eud_swd_exec, seq, bit_len);
 }
 
+/*
+ * The JTAG function never answers a FREQ_RD queued behind JTAG_TMS, so TMS
+ * packets go out without a reply to wait for.
+ */
+static int eud_jtag_send(uint8_t *buf, unsigned int len)
+{
+	return eud_bulk_write(&eud_jtag, buf, len);
+}
+
+static int eud_jtag_tms_sequence(const uint8_t *seq, unsigned int bit_len)
+{
+	return eud_tms_sequence(EUD_JTAG_CMD_TMS, eud_jtag_send, seq, bit_len);
+}
+
+/* A DPIDR read straight after a line reset, outside the transfer queue. */
+static int eud_swd_probe_dpidr(void)
+{
+	uint8_t out[] = {
+		(swd_cmd(true, false, DP_DPIDR) | SWD_CMD_START | SWD_CMD_PARK) & ~SWD_CMD_STOP,
+		EUD_SWD_CMD_STATUS,
+		EUD_CMD_FLUSH,
+	};
+	uint8_t in[4 + EUD_SWD_STATUS_SIZE];
+
+	int retval = eud_bulk_write(&eud_swd, out, sizeof(out));
+	if (retval != ERROR_OK)
+		return retval;
+
+	retval = eud_bulk_read(&eud_swd, in, sizeof(in));
+	if (retval != ERROR_OK)
+		return retval;
+
+	uint32_t status = le_to_h_u32(&in[4]);
+	if (status & (SWD_CMD_STATUS_PARITY_ERR | SWD_CMD_STATUS_WAIT_TIMEOUT) ||
+			FIELD_GET(SWD_CMD_STATUS_ACK, status) != SWD_ACK_OK) {
+		LOG_DEBUG("EUD SWD DPIDR probe status 0x%08" PRIx32, status);
+		return ERROR_FAIL;
+	}
+
+	return ERROR_OK;
+}
+
+/* Bring the SWD function back after the JTAG function; closed on failure. */
+static int eud_swd_reenable(void)
+{
+	int retval = eud_open_swd_after_enable();
+	if (retval == ERROR_OK)
+		retval = eud_swd_prepare();
+	if (retval != ERROR_OK)
+		eud_close(&eud_swd);
+
+	return retval;
+}
+
+/*
+ * A SoC-600 SWJ-DP comes out of reset in JTAG and only leaves it through the
+ * ADIv6 dormant sequences seen by its JTAG TAP with nTRST released. The SWD
+ * function drives SWCLKTCK/SWDIOTMS but holds the DAP in TAP reset, so
+ * neither JTAG-to-SWD nor dormant-to-SWD sent from it reaches the DP. Send
+ * them through the JTAG function instead, then hand the DP, now in SWD, back
+ * to the SWD function.
+ */
+static int eud_jtag_switch_to_swd(void)
+{
+	static const uint8_t tlr[] = { 0x3f };
+	uint8_t buf[EUD_SWD_BUFFER_SIZE];
+	unsigned int len = 0;
+
+	eud_close(&eud_swd);
+
+	int retval = eud_ctl_out(EUD_CTL_JTAG_ON_CLEAR, EUD_CTL_JTAG_ON_SET);
+	if (retval == ERROR_OK)
+		retval = eud_open_after_enable(EUD_JTAG_PID, &eud_jtag);
+	if (retval != ERROR_OK)
+		goto swd;
+
+	/*
+	 * PERIPH_RST clears both FIFOs, so a command it overtakes is lost: give
+	 * it time to finish, then wait for a reply before driving the TAP.
+	 */
+	retval = eud_op_no_payload(&eud_jtag, EUD_JTAG_CMD_PERIPH_RST);
+	if (retval == ERROR_OK) {
+		alive_sleep(10);
+		retval = eud_exec(&eud_jtag, EUD_JTAG_CMD_FREQ_RD, buf, 0);
+	}
+	if (retval != ERROR_OK)
+		goto swd;
+
+	LOG_DEBUG("EUD: JTAG function up");
+
+	retval = eud_ctl_out(EUD_CTL_ROUTES, EUD_CTL_DAP_MUX_SEL | EUD_CTL_DAP_TDO_SEL);
+	if (retval != ERROR_OK)
+		goto swd;
+
+	// Pulse TRST, then release every reset: the TAP commands never drive them
+	len += eud_put_op(&buf[len], EUD_JTAG_CMD_BITBANG,
+			EUD_JTAG_BB_RESET_DEFAULT & ~(EUD_JTAG_BB_TRST_N | EUD_JTAG_BB_GPIO_TRST_N));
+	len += eud_put_op(&buf[len], EUD_JTAG_CMD_BITBANG, EUD_JTAG_BB_RESET_DEFAULT);
+	buf[len++] = EUD_CMD_FLUSH;
+	retval = eud_bulk_write(&eud_jtag, buf, len);
+	if (retval == ERROR_OK)
+		retval = eud_bulk_read(&eud_jtag, buf, 8);
+	if (retval != ERROR_OK)
+		goto swd;
+
+	LOG_DEBUG("EUD: TRST pulsed");
+
+	// TMS high for 6 clocks reaches Test-Logic-Reset, 2 low park in Run-Test/Idle
+	retval = eud_jtag_tms_sequence(tlr, 8);
+	if (retval == ERROR_OK)
+		retval = eud_jtag_tms_sequence(swd_seq_jtag_to_dormant, swd_seq_jtag_to_dormant_len);
+	if (retval == ERROR_OK)
+		retval = eud_jtag_tms_sequence(swd_seq_dormant_to_swd, swd_seq_dormant_to_swd_len);
+	// Nothing acknowledges the TMS packets: let the last one clock out
+	if (retval == ERROR_OK)
+		alive_sleep(5);
+
+swd:
+	eud_close(&eud_jtag);
+
+	int swd_retval = eud_swd_reenable();
+
+	return retval != ERROR_OK ? retval : swd_retval;
+}
+
+/*
+ * Runs after every sequence meant to leave the DP in SWD. In auto mode a DP
+ * that reports SWD on JTAGNSW or answers DPIDR is left alone, so DPs that
+ * honour the sequences from the SWD function (SoC-400) never see the JTAG
+ * function and, with JTAGNSW clear, no extra SWD traffic either. A probe
+ * leaves the line out of reset, so a line reset follows it.
+ */
+static int eud_swd_check_switched(void)
+{
+	uint32_t ctl_in;
+
+	if (eud_jtag_switch == EUD_JTAG_SWITCH_OFF || eud_jtag_switch_failed)
+		return ERROR_OK;
+
+	if (eud_jtag_switch == EUD_JTAG_SWITCH_AUTO) {
+		if (eud_ctl_in(&ctl_in) != ERROR_OK || !(ctl_in & EUD_CTL_IN_JTAGNSW))
+			return ERROR_OK;
+
+		if (eud_swd_probe_dpidr() == ERROR_OK)
+			return eud_ditms_sequence(swd_seq_line_reset, swd_seq_line_reset_len);
+
+		LOG_DEBUG("EUD: DP silent and in JTAG (ctl_in 0x%08" PRIx32 ")", ctl_in);
+	}
+
+	int retval = eud_jtag_switch_to_swd();
+	if (retval == ERROR_OK)
+		retval = eud_ctl_in(&ctl_in);
+	if (retval == ERROR_OK && (ctl_in & EUD_CTL_IN_JTAGNSW))
+		retval = ERROR_FAIL;
+	if (retval != ERROR_OK) {
+		LOG_ERROR("EUD: switching the DP to SWD through the JTAG function failed, not "
+				"retrying until \"eud jtag_switch\" is set again");
+		eud_jtag_switch_failed = true;
+		return retval;
+	}
+
+	LOG_INFO("EUD: DP switched to SWD through the JTAG function");
+	return eud_ditms_sequence(swd_seq_line_reset, swd_seq_line_reset_len);
+}
+
 static int eud_swd_switch_seq(enum swd_special_seq seq)
 {
+	int retval;
+
+	// A failed JTAG function switch can leave the SWD function closed
+	if (!eud_swd.handle) {
+		retval = eud_swd_reenable();
+		if (retval != ERROR_OK)
+			return retval;
+	}
+
 	switch (seq) {
 	case LINE_RESET:
 		LOG_DEBUG("SWD line reset");
 		return eud_ditms_sequence(swd_seq_line_reset, swd_seq_line_reset_len);
 	case JTAG_TO_SWD:
 		LOG_DEBUG("JTAG-to-SWD");
-		return eud_ditms_sequence(swd_seq_jtag_to_swd, swd_seq_jtag_to_swd_len);
+		retval = eud_ditms_sequence(swd_seq_jtag_to_swd, swd_seq_jtag_to_swd_len);
+		break;
 	case JTAG_TO_DORMANT:
 		LOG_DEBUG("JTAG-to-DORMANT");
 		return eud_ditms_sequence(swd_seq_jtag_to_dormant, swd_seq_jtag_to_dormant_len);
@@ -492,7 +744,8 @@ static int eud_swd_switch_seq(enum swd_special_seq seq)
 		return eud_ditms_sequence(swd_seq_swd_to_dormant, swd_seq_swd_to_dormant_len);
 	case DORMANT_TO_SWD:
 		LOG_DEBUG("DORMANT-to-SWD");
-		return eud_ditms_sequence(swd_seq_dormant_to_swd, swd_seq_dormant_to_swd_len);
+		retval = eud_ditms_sequence(swd_seq_dormant_to_swd, swd_seq_dormant_to_swd_len);
+		break;
 	case DORMANT_TO_JTAG:
 		LOG_DEBUG("DORMANT-to-JTAG");
 		return eud_ditms_sequence(swd_seq_dormant_to_jtag, swd_seq_dormant_to_jtag_len);
@@ -500,6 +753,11 @@ static int eud_swd_switch_seq(enum swd_special_seq seq)
 		LOG_ERROR("Sequence %d not supported", seq);
 		return ERROR_FAIL;
 	}
+
+	if (retval != ERROR_OK)
+		return retval;
+
+	return eud_swd_check_switched();
 }
 
 static int eud_swd_init(void)
@@ -775,6 +1033,7 @@ fail:
 static int eud_quit(void)
 {
 	eud_close(&eud_swd);
+	eud_close(&eud_jtag);
 	eud_close(&eud_ctl);
 
 	if (eud_libusb_ctx) {
@@ -836,6 +1095,47 @@ static int eud_speed_div(int speed, int *khz)
 	return ERROR_OK;
 }
 
+COMMAND_HANDLER(eud_handle_jtag_switch_command)
+{
+	if (CMD_ARGC > 1)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	if (CMD_ARGC == 1) {
+		const struct nvp *n = nvp_name2value(nvp_eud_jtag_switch, CMD_ARGV[0]);
+		if (!n->name)
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+
+		eud_jtag_switch = n->value;
+		eud_jtag_switch_failed = false;
+	}
+
+	command_print(CMD, "%s", nvp_value2name(nvp_eud_jtag_switch, eud_jtag_switch)->name);
+	return ERROR_OK;
+}
+
+static const struct command_registration eud_subcommand_handlers[] = {
+	{
+		.name = "jtag_switch",
+		.handler = eud_handle_jtag_switch_command,
+		.mode = COMMAND_ANY,
+		.help = "switch the DP to SWD through the JTAG function: "
+			"when it does not answer (auto), always (on) or never (off)",
+		.usage = "['auto'|'on'|'off']",
+	},
+	COMMAND_REGISTRATION_DONE
+};
+
+static const struct command_registration eud_command_handlers[] = {
+	{
+		.name = "eud",
+		.mode = COMMAND_ANY,
+		.help = "perform EUD management",
+		.chain = eud_subcommand_handlers,
+		.usage = "",
+	},
+	COMMAND_REGISTRATION_DONE
+};
+
 static const struct swd_driver eud_swd_driver = {
 	.init = eud_swd_init,
 	.switch_seq = eud_swd_switch_seq,
@@ -848,6 +1148,7 @@ struct adapter_driver eud_adapter_driver = {
 	.name = "eud",
 	.transport_ids = TRANSPORT_SWD,
 	.transport_preferred_id = TRANSPORT_SWD,
+	.commands = eud_command_handlers,
 
 	.init = eud_init,
 	.quit = eud_quit,

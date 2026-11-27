@@ -3963,6 +3963,21 @@ ATB trace, JTAG, SWD and COM port).
 This OpenOCD driver configures the SWD sub-device to allow debugging
 over that protocol.
 
+@deffn {Command} {eud jtag_switch} [@option{auto}|@option{on}|@option{off}]
+Some SWJ-DPs, such as the CoreSight SoC-600 DP on Glymur, reset into
+JTAG and leave it only through the ADIv6 dormant sequences received by
+their JTAG TAP, which the SWD sub-device cannot reach. The driver can
+send those sequences through the JTAG sub-device and then hand the DP,
+now in SWD, back to the SWD sub-device. With @option{auto} (the default)
+this happens only when, after a sequence that should have selected SWD,
+the DP still reports JTAG on its JTAGNSW signal and does not answer a
+DPIDR read, so SoC-400 DPs keep the plain SWD path. @option{on} always
+switches through the JTAG sub-device, @option{off} never does. If a
+switch fails or the DP is still in JTAG afterwards, no further switch is
+tried until this command is run again. Without an argument, prints the
+current setting.
+@end deffn
+
 @end deffn
 
 @section Transport Configuration
